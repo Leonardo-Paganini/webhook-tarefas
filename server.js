@@ -1,6 +1,6 @@
 const express = require('express');
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '50mb' }));
 
 // ==================== CONFIGURAÇÕES ====================
 const SUPABASE_URL     = process.env.SUPABASE_URL;
@@ -10,6 +10,13 @@ const EVO_URL          = process.env.EVO_URL;
 const EVO_API_KEY      = process.env.EVO_API_KEY;
 const EVO_INSTANCE     = process.env.EVO_INSTANCE || 'tarefas-bot';
 const PORT             = process.env.PORT || 3000;
+
+// IDs dos grupos permitidos (formato: XXXXXXXXXXX@g.us)
+// Deixe vazio para aceitar mensagens diretas, adicione IDs de grupos para filtrar
+// Ex: ['5514999999999-1234567890@g.us', '120363XXXXXX@g.us']
+const GRUPOS_PERMITIDOS = process.env.GRUPOS_PERMITIDOS
+  ? process.env.GRUPOS_PERMITIDOS.split(',').map(g => g.trim())
+  : [];
 
 // ==================== SUPABASE ====================
 async function supabaseQuery(table, method = 'GET', body = null, filter = '') {
@@ -33,16 +40,55 @@ async function supabaseQuery(table, method = 'GET', body = null, filter = '') {
   return method === 'DELETE' ? true : res.json();
 }
 
+// ==================== TRANSCREVER ÁUDIO ====================
+async function transcreverAudio(base64Audio, mimetype) {
+  if (!CLAUDE_API_KEY) return null;
+  try {
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': CLAUDE_API_KEY,
+        'anthropic-version': '2023-06-01'
+      },
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-20250514',
+        max_tokens: 500,
+        messages: [{
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: 'Transcreva exatamente o que foi dito neste áudio. Retorne apenas a transcrição, sem comentários adicionais.'
+            },
+            {
+              type: 'document',
+              source: {
+                type: 'base64',
+                media_type: mimetype || 'audio/ogg',
+                data: base64Audio
+              }
+            }
+          ]
+        }]
+      })
+    });
+    const data = await res.json();
+    return data.content?.[0]?.text || null;
+  } catch (e) {
+    console.error('Erro transcrição áudio:', e.message);
+    return null;
+  }
+}
+
 // ==================== CLAUDE API ====================
 async function interpretarMensagem(mensagem, nomeColaborador) {
   if (!CLAUDE_API_KEY) {
-    // Sem Claude API — extrai dados básicos
-    return {
-      titulo: mensagem.substring(0, 100),
-      prioridade: 'media',
-      data_limite: null
-    };
+    return { titulo: mensagem.substring(0, 100), prioridade: 'media', data_limite: null };
   }
+
+  const hoje = new Date().toLocaleDateString('pt-BR');
+  const hojeISO = new Date().toISOString().split('T')[0];
 
   try {
     const res = await fetch('https://api.anthropic.com/v1/messages', {
@@ -54,25 +100,34 @@ async function interpretarMensagem(mensagem, nomeColaborador) {
       },
       body: JSON.stringify({
         model: 'claude-sonnet-4-20250514',
-        max_tokens: 400,
+        max_tokens: 500,
         messages: [{
           role: 'user',
-          content: `Você é um assistente que extrai tarefas de mensagens de colaboradores de uma empresa.
+          content: `Você é um assistente especializado em extrair tarefas de mensagens de colaboradores de uma empresa de construção/compras.
+Data de hoje: ${hoje} (${hojeISO})
 Colaborador: ${nomeColaborador}
 Mensagem: "${mensagem}"
 
-Retorne APENAS um JSON válido sem markdown com:
-{
-  "titulo": "título curto e objetivo da tarefa (máx 80 chars)",
-  "prioridade": "baixa|media|alta|urgente",
-  "data_limite": "YYYY-MM-DD ou null"
-}
+Regras importantes:
+- Se a pessoa disse "prazo a definir", "sem prazo", "a combinar" → data_limite deve ser null
+- Se disse "hoje" → use ${hojeISO}
+- Se disse "amanhã" → use o dia seguinte
+- Se disse "dia 30/05" ou "30 de maio" → converta para YYYY-MM-DD
+- Se disse "essa semana" → use a sexta-feira da semana atual
+- Extraia o título de forma objetiva e clara (máx 80 chars)
+- Se for um lembrete pessoal, mantenha o contexto (ex: "Lembrar de pagar X")
+- Prioridade urgente: "urgente", "hoje", "agora", "emergência", "imediato"
+- Prioridade alta: "amanhã", "essa semana", "importante", "prioritário"
+- Prioridade média: prazo > 1 semana ou sem especificação
+- Prioridade baixa: "quando puder", "sem pressa", "futuro"
 
-Exemplos de prioridade:
-- urgente: "urgente", "hoje", "agora", "emergência"
-- alta: "amanhã", "essa semana", "importante"  
-- media: sem prazo específico ou prazo > 1 semana
-- baixa: "quando puder", "sem pressa"`
+Retorne APENAS um JSON válido sem markdown:
+{
+  "titulo": "título objetivo da tarefa",
+  "prioridade": "baixa|media|alta|urgente",
+  "data_limite": "YYYY-MM-DD ou null",
+  "prazo_a_definir": true/false
+}`
         }]
       })
     });
@@ -87,20 +142,32 @@ Exemplos de prioridade:
   }
 }
 
+// ==================== BUSCAR ÁUDIO BASE64 ====================
+async function buscarAudioBase64(messageId) {
+  if (!EVO_URL || !EVO_API_KEY) return null;
+  try {
+    const res = await fetch(`${EVO_URL}/chat/getBase64FromMediaMessage/${EVO_INSTANCE}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'apikey': EVO_API_KEY },
+      body: JSON.stringify({ message: { key: { id: messageId } }, convertToMp4: false })
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.base64 || null;
+  } catch (e) {
+    console.error('Erro ao buscar áudio:', e.message);
+    return null;
+  }
+}
+
 // ==================== EVOLUTION API ====================
 async function enviarMensagem(numero, texto) {
   if (!EVO_URL || !EVO_API_KEY) return;
   try {
     await fetch(`${EVO_URL}/message/sendText/${EVO_INSTANCE}`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'apikey': EVO_API_KEY
-      },
-      body: JSON.stringify({
-        number: numero,
-        text: texto
-      })
+      headers: { 'Content-Type': 'application/json', 'apikey': EVO_API_KEY },
+      body: JSON.stringify({ number: numero, text: texto })
     });
   } catch (e) {
     console.error('Erro ao enviar mensagem:', e.message);
@@ -109,48 +176,85 @@ async function enviarMensagem(numero, texto) {
 
 // ==================== WEBHOOK PRINCIPAL ====================
 app.post('/webhook/whatsapp', async (req, res) => {
-  res.status(200).json({ ok: true }); // responde rápido para o Evolution API
+  res.status(200).json({ ok: true });
 
   try {
     const body = req.body;
 
-    // Filtra apenas mensagens recebidas (não enviadas pelo bot)
+    // Filtra apenas mensagens recebidas
     if (!body?.data?.key || body?.data?.key?.fromMe) return;
     if (body?.event !== 'messages.upsert') return;
 
-    const numero    = body.data.key.remoteJid?.replace('@s.whatsapp.net', '');
-    const mensagem  = body.data.message?.conversation ||
-                      body.data.message?.extendedTextMessage?.text || '';
+    const remoteJid = body.data.key.remoteJid || '';
+    const isGrupo   = remoteJid.endsWith('@g.us');
 
-    if (!numero || !mensagem) return;
+    // ── FILTRO DE GRUPOS ──────────────────────────────────────
+    if (GRUPOS_PERMITIDOS.length > 0) {
+      // Se há grupos configurados, só aceita mensagens desses grupos
+      if (!isGrupo || !GRUPOS_PERMITIDOS.includes(remoteJid)) {
+        console.log(`⏭️ Ignorado (fora dos grupos permitidos): ${remoteJid}`);
+        return;
+      }
+    } else {
+      // Sem grupos configurados — aceita apenas mensagens diretas (não grupos)
+      if (isGrupo) {
+        console.log(`⏭️ Ignorado (grupo sem configuração): ${remoteJid}`);
+        return;
+      }
+    }
+
+    // Número do remetente
+    const numero = isGrupo
+      ? body.data.key.participant?.replace('@s.whatsapp.net', '')
+      : remoteJid.replace('@s.whatsapp.net', '');
+
+    // Detecta tipo de mensagem
+    const msgData  = body.data.message;
+    const isAudio  = !!(msgData?.audioMessage || msgData?.pttMessage);
+    let mensagem   = msgData?.conversation || msgData?.extendedTextMessage?.text || '';
+
+    if (!numero) return;
+
+    // ── ÁUDIO ─────────────────────────────────────────────────
+    if (isAudio && !mensagem) {
+      console.log(`🎤 Áudio recebido de ${numero} — transcrevendo...`);
+      const base64 = await buscarAudioBase64(body.data.key.id);
+      if (base64) {
+        const transcricao = await transcreverAudio(base64, 'audio/ogg');
+        if (transcricao) {
+          mensagem = transcricao;
+          console.log(`📝 Transcrição: ${mensagem}`);
+        }
+      }
+    }
+
+    if (!mensagem) return;
 
     console.log(`📱 Mensagem de ${numero}: ${mensagem}`);
 
-    // 1. Busca colaborador pelo número
+    // ── BUSCA COLABORADOR ──────────────────────────────────────
     const colaboradores = await supabaseQuery(
       'solicitantes', 'GET', null,
       `telefone=eq.${numero}&ativo=eq.true`
     );
 
+    // Número não cadastrado — NÃO responde nada (silencioso)
     if (!colaboradores || colaboradores.length === 0) {
-      await enviarMensagem(
-        body.data.key.remoteJid,
-        '❌ Número não cadastrado no sistema. Fale com o administrador.'
-      );
+      console.log(`⚠️ Número não cadastrado: ${numero} — ignorando silenciosamente`);
       return;
     }
 
     const colaborador = colaboradores[0];
     console.log(`👤 Colaborador: ${colaborador.nome}`);
 
-    // 2. Interpreta com Claude
+    // ── INTERPRETA COM CLAUDE ──────────────────────────────────
     const tarefa = await interpretarMensagem(mensagem, colaborador.nome);
-    console.log(`🤖 Tarefa interpretada:`, tarefa);
+    console.log(`🤖 Tarefa:`, tarefa);
 
-    // 3. Salva no Supabase
+    // ── SALVA NO SUPABASE ──────────────────────────────────────
     const novaTarefa = {
       titulo: tarefa.titulo || mensagem.substring(0, 100),
-      descricao: '',
+      descricao: isAudio ? `🎤 Áudio transcrito: "${mensagem}"` : '',
       status: 'a_fazer',
       prioridade: tarefa.prioridade || 'media',
       responsavel_id: colaborador.id,
@@ -162,21 +266,24 @@ app.post('/webhook/whatsapp', async (req, res) => {
     };
 
     const resultado = await supabaseQuery('tarefas', 'POST', novaTarefa);
-    console.log(`✅ Tarefa criada:`, resultado?.[0]?.id);
+    console.log(`✅ Tarefa criada: #${resultado?.[0]?.id?.substring(0, 8)}`);
 
-    // 4. Confirma para o colaborador
-    const prioEmoji = {
-      baixa: '🔵', media: '🟡', alta: '🟠', urgente: '🔴'
-    };
+    // ── CONFIRMAÇÃO ────────────────────────────────────────────
+    const prioEmoji = { baixa: '🔵', media: '🟡', alta: '🟠', urgente: '🔴' };
+    const prazoTexto = tarefa.prazo_a_definir
+      ? '📅 Prazo: a definir'
+      : novaTarefa.data_limite
+        ? `📅 Prazo: ${new Date(novaTarefa.data_limite + 'T00:00:00').toLocaleDateString('pt-BR')}`
+        : '📅 Sem prazo definido';
 
     const confirmacao = `✅ *Tarefa registrada, ${colaborador.nome.split(' ')[0]}!*
 
 📌 *${novaTarefa.titulo}*
 ${prioEmoji[novaTarefa.prioridade]} Prioridade: ${novaTarefa.prioridade.charAt(0).toUpperCase() + novaTarefa.prioridade.slice(1)}
-${novaTarefa.data_limite ? `📅 Prazo: ${new Date(novaTarefa.data_limite + 'T00:00:00').toLocaleDateString('pt-BR')}` : '📅 Sem prazo definido'}
+${prazoTexto}${isAudio ? '\n🎤 Registrado via áudio' : ''}
 🔢 ID: #${resultado?.[0]?.id?.substring(0, 8) || '---'}`;
 
-    await enviarMensagem(body.data.key.remoteJid, confirmacao);
+    await enviarMensagem(remoteJid, confirmacao);
 
   } catch (e) {
     console.error('Erro no webhook:', e);
@@ -191,7 +298,8 @@ app.get('/', (req, res) => {
     timestamp: new Date().toISOString(),
     supabase: !!SUPABASE_URL,
     claude: !!CLAUDE_API_KEY,
-    evolution: !!EVO_URL
+    evolution: !!EVO_URL,
+    grupos_permitidos: GRUPOS_PERMITIDOS.length > 0 ? GRUPOS_PERMITIDOS : 'apenas mensagens diretas'
   });
 });
 
@@ -200,7 +308,8 @@ app.get('/health', (req, res) => res.json({ ok: true }));
 // ==================== START ====================
 app.listen(PORT, () => {
   console.log(`🚀 Webhook server rodando na porta ${PORT}`);
-  console.log(`✅ Supabase: ${SUPABASE_URL ? 'configurado' : '❌ não configurado'}`);
-  console.log(`✅ Claude:   ${CLAUDE_API_KEY ? 'configurado' : '⚠️ não configurado (modo básico)'}`);
+  console.log(`✅ Supabase:  ${SUPABASE_URL ? 'configurado' : '❌ não configurado'}`);
+  console.log(`✅ Claude:    ${CLAUDE_API_KEY ? 'configurado' : '⚠️ não configurado (modo básico)'}`);
   console.log(`✅ Evolution: ${EVO_URL ? 'configurado' : '❌ não configurado'}`);
+  console.log(`📱 Modo: ${GRUPOS_PERMITIDOS.length > 0 ? `grupos: ${GRUPOS_PERMITIDOS.join(', ')}` : 'apenas mensagens diretas'}`);
 });
